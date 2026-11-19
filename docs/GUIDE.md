@@ -198,6 +198,42 @@ Known limit: **semantic drift**. A small model may reword the question into a sl
 intermittently under load" when the user never said so). The detectors cannot judge meaning, so the approval
 step, which shows the exact text, is what catches this.
 
+### 4e. Step 5a: system-side verification
+
+File: `lattice/verify.py`. Try it: `python scripts/verify_demo.py --cpu`.
+
+The model's "done" is a claim. With checks, the system decides:
+
+```python
+agent = Agent(backend, build_default_tools(ws), workspace=ws)
+result = agent.run("Write a note titled Kickoff", checks=[
+    FileExists("notes/kickoff.md"),
+    FileContains("notes/kickoff.md", "Status: draft"),
+])
+```
+
+- When the model sends `final`, the loop runs the checks. If any fail, the answer is **not accepted**: the
+  failures go back as an observation and the model may repair the work, within its step budget.
+- `result.verified` is the checks' verdict on the real state (`None` if no checks were given);
+  `result.finished` means the model concluded and the checks passed; `result.checks` lists each result.
+- Built-in checks: `FileExists`, `NoFile`, `FileContains`, `FileMatches` (regex), `FileEquals`, and
+  `Predicate(label, fn)` for anything you can test in code. `Predicate` is the integration point for your own
+  validators.
+- Checks are deterministic and read-only; a check that crashes counts as FAILED; file checks go through the
+  workspace jail; failure messages name the expectation and never echo file contents.
+- The ledger records verified runs ("Verified by N check(s)") and, for failures, which checks failed.
+
+How we test it: a model that lies ("done" with nothing written) is rejected and then repairs the work; a
+model that never fixes it ends unfinished with `verified=False`; crashing and invalid checks fail closed. Mutation
+check: with the verifier disabled, 4 tests fail.
+
+Physics view: this is **measurement instead of testimony**. You do not accept the apparatus's own report of
+its state; you read the instrument. The failure message is also feedback in a control loop: the model
+corrects toward a setpoint it can measure.
+
+Note: a failing check's *name* tells the model what is expected (for example the exact file path), so the
+verifier doubles as a teacher. Do not put secrets in check names or expected text.
+
 ## 5. Problems we hit on real hardware (and the fixes)
 
 These are the lessons from the first live run. They are why the code looks the way it does.
@@ -237,8 +273,8 @@ python scripts/skills_demo.py --cpu                   # same task with vs. witho
 3. **Skills on demand** (done): a compact index of skills; the model picks one, then only that skill loads.
 4. **Privacy gateway + external oracle**: (4a done) abstract, verify, approve, audit; (4b done) a local model may reword the question while the
    code re-verifies it; (4c next) a real external provider adapter.
-5. **Hardening and packaging**: system-side verification of outcomes (does the file exist?),
-   OS-level sandboxing, an HTTP API so other software can call Lattice, tracing and metrics, and
+5. **Hardening and packaging**: (5a done) system-side verification of outcomes; next: an HTTP API so other
+   software can call Lattice, packaging, OS-level sandboxing, an HTTP API so other software can call Lattice, tracing and metrics, and
    packaging for distribution.
 
 Design intent for integration and scale: the backend, tools and ledger are interfaces, so each can

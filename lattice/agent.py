@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
+from typing import Sequence
 
 from .backends import Message, ModelBackend
 from .memory import Ledger, format_memory_block
 from .skills import SkillRegistry, build_skill_tool, format_skill_index
-from .tools import Tool, ToolError
+from .tools import Tool, ToolError, Workspace
+from .verify import Check, CheckResult, format_failures, run_checks
 
 MAX_OBSERVATION_CHARS = 4000  # crude guard against context rot (Phase 4 improves this)
 
@@ -67,6 +69,8 @@ class AgentResult:
     finished: bool
     transcript: list[Message] = field(default_factory=list)
     tool_calls: int = 0  # how many tools actually ran (0 means the model just talked)
+    verified: bool | None = None  # None: no checks were given. True/False: the checks' verdict on the real state.
+    checks: list[CheckResult] = field(default_factory=list)  # per-check results from the last verification
 
 
 class Agent:
@@ -79,7 +83,9 @@ class Agent:
         memory_limit: int = 5,
         skills: SkillRegistry | None = None,
         skill_index_limit: int = 8,
+        workspace: Workspace | None = None,
     ):
+        self.workspace = workspace  # needed only when you pass checks to run()
         self.backend = backend
         self.tools = dict(tools)  # copy: never mutate the caller's dict
         self.skills = skills
@@ -90,7 +96,11 @@ class Agent:
         self.ledger = ledger
         self.memory_limit = memory_limit
 
-    def run(self, task: str) -> AgentResult:
+    def run(self, task: str, checks: Sequence[Check] | None = None) -> AgentResult:
+        """Run a task. With `checks`, the model's "final" is only accepted once every check passes; failures
+        are fed back so it can repair the work (within max_steps)."""
+        if checks and self.workspace is None:
+            raise ValueError("checks need a workspace: create the Agent with workspace=<the same Workspace as its tools>")
         system = build_system_prompt(self.tools)
         task_id = uuid.uuid4().hex[:8]
         if self.skills is not None:
@@ -103,7 +113,7 @@ class Agent:
             {"role": "system", "content": system},
             {"role": "user", "content": task},
         ]
-        result = self._loop(messages)
+        result = self._loop(messages, checks or ())
         if self.ledger is not None:
             self._record(task, task_id, result)
         return result
@@ -117,9 +127,14 @@ class Agent:
             if result.tool_calls == 0:
                 return  # nothing was done or observed, so there is nothing worth remembering
             text = f"Task '{short}' finished in {result.steps} steps using {result.tool_calls} tool call(s)."
+            if result.verified:
+                text += f" Verified by {len(result.checks)} check(s)."
             self.ledger.add("run", text, source="system", task_id=task_id)
         else:
             text = f"Task '{short}' did NOT finish within {result.steps} steps."
+            failing = [r.name for r in result.checks if not r.ok]
+            if failing:
+                text += " Failed checks: " + "; ".join(failing)[:300] + "."
             self.ledger.add("error", text, source="system", task_id=task_id)
 
     def _record_effect(self, action: dict, observation: str) -> None:
@@ -132,7 +147,7 @@ class Agent:
         detail = ", ".join(f"{k}={' '.join(str(v).split())[:60]!r}" for k, v in args.items())
         self.ledger.add("fact", f"{tool.name}({detail}) succeeded: {observation[:120]}", source="system")
 
-    def _loop(self, messages: list[Message]) -> AgentResult:
+    def _loop(self, messages: list[Message], checks: Sequence[Check] = ()) -> AgentResult:
         tool_calls = 0
         for step in range(1, self.max_steps + 1):
             reply = self.backend.complete(messages)
@@ -157,6 +172,13 @@ class Agent:
                         "Use a tool to do the work first, then give a short text answer."
                     )})
                     continue
+                if checks:
+                    results = run_checks(checks, self.workspace)
+                    if not all(r.ok for r in results):
+                        # The model CLAIMS it is done; the system says otherwise. Do not accept; tell it why.
+                        messages.append({"role": "user", "content": "OBSERVATION: " + format_failures(results)})
+                        continue
+                    return AgentResult(action["final"], step, True, messages, tool_calls, True, results)
                 return AgentResult(action["final"], step, True, messages, tool_calls)
 
             observation = self._run_tool(action)
@@ -164,6 +186,9 @@ class Agent:
             messages.append({"role": "user", "content": f"OBSERVATION: {observation}"})
             self._record_effect(action, observation)
 
+        if checks:  # never finished: still report the TRUE state of the work
+            results = run_checks(checks, self.workspace)
+            return AgentResult(None, self.max_steps, False, messages, tool_calls, all(r.ok for r in results), results)
         return AgentResult(None, self.max_steps, False, messages, tool_calls)
 
     def _run_tool(self, action: dict) -> str:

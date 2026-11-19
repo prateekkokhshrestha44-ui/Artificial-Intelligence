@@ -6,7 +6,7 @@ machine; external LLMs are a read-only knowledge oracle, queried only through a 
 > **New here? Read [docs/GUIDE.md](docs/GUIDE.md)** -- it explains every part, the design rules, and the
 > real problems we hit on live hardware (and their fixes).
 
-## Status: Steps 1-4b done (local loop, project memory, skills, privacy gateway with verified local rewriting)
+## Status: Steps 1-5a done (local loop, project memory, skills, privacy gateway, system-side verification)
 
 ```
 lattice/
@@ -15,14 +15,15 @@ lattice/
   agent.py      # the observe -> think -> act loop (+ optional ledger)
   memory.py     # SQLite project-memory ledger: typed, provenance, supersede, FTS search
   skills.py     # skills on demand: compact index + use_skill tool (progressive disclosure)
+  verify.py     # system-side checks: the model's 'done' is only accepted when the checks pass
   gateway.py    # privacy gateway: abstract -> verify -> approve -> audit -> external model
 skills/         # example skills (note-taking, commit-message)
 tests/
-  test_agent.py, test_memory.py, test_skills.py, test_gateway.py, test_rewriter.py
+  test_agent.py, test_memory.py, test_skills.py, test_gateway.py, test_rewriter.py, test_verify.py
 docs/
   GUIDE.md      # architecture, concepts, troubleshooting, roadmap
 scripts/
-  live_demo.py, memory_demo.py, skills_demo.py, gateway_demo.py, rewrite_demo.py, ollama_check.py, ollama_matrix.py
+  live_demo.py, memory_demo.py, skills_demo.py, gateway_demo.py, rewrite_demo.py, verify_demo.py, ollama_check.py, ollama_matrix.py
 ```
 
 ## Run the tests (no model needed)
@@ -76,3 +77,15 @@ tools = {**build_default_tools(ws), **build_oracle_tool(gateway)}       # gives 
 ```
 
 See what would leave your machine, offline: `python scripts/gateway_demo.py`.
+
+## Verification (Step 5a)
+
+```python
+from lattice import Agent, FileExists, FileContains
+agent = Agent(backend, tools, workspace=ws)             # same Workspace the tools use
+result = agent.run("Write a note titled Kickoff",
+                   checks=[FileExists("notes/kickoff.md"), FileContains("notes/kickoff.md", "Status: draft")])
+print(result.verified, result.finished)                 # the system's verdict, not the model's claim
+```
+
+Try it: `python scripts/verify_demo.py --cpu` runs one task with and without checks.
