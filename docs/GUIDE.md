@@ -186,8 +186,13 @@ removed, 27 tests fail, so the tests genuinely depend on the check.
 First real measurement (qwen2.5-coder:3b, 3 questions): 1 helpful rewrite (replaced a placeholder with "a
 function"), 1 neutral, 1 harmful (turned "why is our class failing?" into "what error message is shown?",
 a question for the user, not an expert). Nothing leaked in any case. The mechanical sign of the two weak ones
-was that they kept the `[placeholders]`, so rewrites that do are now rejected. Treat rewriting as OPT-IN with
-a small model, and keep approval on.
+was that they kept the `[placeholders]`, so rewrites that do are now rejected. Second round, after the prompt was tightened ("replace every
+placeholder ... no square brackets"): qwen2.5-coder:3b had 0 of 3 rewrites accepted (it kept the brackets every
+time; its one good reply from round one did not repeat, so outputs vary run to run), and qwen2.5-coder:7b had
+1 of 3 accepted (not better than plain abstraction) and 2 rejected for good reasons (it wrote `a_function` and
+`a_file.py`, which look like real identifiers; and it kept `[identifier]`). Conclusion: **no clear benefit at 3B or
+7B, so rewriting is opt-in and off by default**; plain abstraction is the recommended mode. The feature and its
+safety checks stay in the code for stronger models. (Tiny sample: 3 questions per model.)
 
 Known limit: **semantic drift**. A small model may reword the question into a slightly different one ("fail
 intermittently under load" when the user never said so). The detectors cannot judge meaning, so the approval
