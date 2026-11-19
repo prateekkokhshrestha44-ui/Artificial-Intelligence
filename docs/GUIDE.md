@@ -222,6 +222,10 @@ result = agent.run("Write a note titled Kickoff", checks=[
 - Checks are deterministic and read-only; a check that crashes counts as FAILED; file checks go through the
   workspace jail; failure messages name the expectation and never echo file contents.
 - The ledger records verified runs ("Verified by N check(s)") and, for failures, which checks failed.
+- **Stalls**: if the same checks fail several times in a row (default 3, `Agent(max_repeat_failures=...)`,
+  `None` disables), the run stops early with `result.stopped_reason` set, instead of burning every step. From the
+  second repeat the feedback adds: this is the same failure, change what you write, and quoted text must appear
+  EXACTLY, character for character.
 
 How we test it: a model that lies ("done" with nothing written) is rejected and then repairs the work; a
 model that never fixes it ends unfinished with `verified=False`; crashing and invalid checks fail closed. Mutation
@@ -230,6 +234,13 @@ check: with the verifier disabled, 4 tests fail.
 Physics view: this is **measurement instead of testimony**. You do not accept the apparatus's own report of
 its state; you read the instrument. The failure message is also feedback in a control loop: the model
 corrects toward a setpoint it can measure.
+
+First live run (qwen2.5-coder:3b): without checks the model reported success after writing the wrong file. With
+checks, every false "done" was rejected and the feedback taught it the right path and title in one repair, but it
+then resent the identical file three times (it wrote `**Status:** draft` where the check needs the exact text
+`Status: draft`) and used all its steps. The verifier never accepted a false result, but the small model could
+not always act on the feedback. That led to the stall detection above; the real transcript is a regression test.
+Expect a small model to complete only some checked tasks; the guarantee is that what is reported is true.
 
 Note: a failing check's *name* tells the model what is expected (for example the exact file path), so the
 verifier doubles as a teacher. Do not put secrets in check names or expected text.

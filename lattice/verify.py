@@ -178,14 +178,23 @@ def run_checks(checks: Sequence[Check], ws: Workspace) -> list[CheckResult]:
     return results
 
 
-def format_failures(results: Sequence[CheckResult]) -> str:
-    """The message that goes back to the model. Names expectations only; never file contents."""
+def format_failures(results: Sequence[CheckResult], repeated: int = 1) -> str:
+    """The message that goes back to the model. Names expectations only; never file contents.
+    `repeated` > 1 means the same checks have now failed several times in a row."""
     failed = [r for r in results if not r.ok]
     lines = [f"- {r.name}: {r.detail}" for r in failed[:MAX_FAILURES_SHOWN]]
     if len(failed) > MAX_FAILURES_SHOWN:
         lines.append(f"- ... and {len(failed) - MAX_FAILURES_SHOWN} more")
+    hint = ""
+    if repeated > 1:
+        hint = (
+            f"\nThis is the SAME failure as last time (seen {repeated} times in a row), so repeating the same action "
+            "will not help. Change what you write. Where a check shows text in quotes, that text must appear "
+            "EXACTLY, character for character, with no added formatting."
+        )
     return (
         f"verification failed ({len(failed)} of {len(results)} checks), so the task is NOT finished yet:\n"
         + "\n".join(lines)
+        + hint
         + "\nFix this with tools, then send your final answer again."
     )

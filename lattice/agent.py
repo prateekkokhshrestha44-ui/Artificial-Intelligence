@@ -71,6 +71,7 @@ class AgentResult:
     tool_calls: int = 0  # how many tools actually ran (0 means the model just talked)
     verified: bool | None = None  # None: no checks were given. True/False: the checks' verdict on the real state.
     checks: list[CheckResult] = field(default_factory=list)  # per-check results from the last verification
+    stopped_reason: str | None = None  # set when the run was cut short on purpose (e.g. a stall), else None
 
 
 class Agent:
@@ -84,7 +85,9 @@ class Agent:
         skills: SkillRegistry | None = None,
         skill_index_limit: int = 8,
         workspace: Workspace | None = None,
+        max_repeat_failures: int | None = 3,
     ):
+        self.max_repeat_failures = max_repeat_failures  # stop early if the same checks fail this many times in a row
         self.workspace = workspace  # needed only when you pass checks to run()
         self.backend = backend
         self.tools = dict(tools)  # copy: never mutate the caller's dict
@@ -132,6 +135,8 @@ class Agent:
             self.ledger.add("run", text, source="system", task_id=task_id)
         else:
             text = f"Task '{short}' did NOT finish within {result.steps} steps."
+            if result.stopped_reason:
+                text += f" Stopped early ({result.stopped_reason})."
             failing = [r.name for r in result.checks if not r.ok]
             if failing:
                 text += " Failed checks: " + "; ".join(failing)[:300] + "."
@@ -149,6 +154,8 @@ class Agent:
 
     def _loop(self, messages: list[Message], checks: Sequence[Check] = ()) -> AgentResult:
         tool_calls = 0
+        last_failures: tuple = ()
+        repeats = 0
         for step in range(1, self.max_steps + 1):
             reply = self.backend.complete(messages)
             messages.append({"role": "assistant", "content": reply})
@@ -176,7 +183,13 @@ class Agent:
                     results = run_checks(checks, self.workspace)
                     if not all(r.ok for r in results):
                         # The model CLAIMS it is done; the system says otherwise. Do not accept; tell it why.
-                        messages.append({"role": "user", "content": "OBSERVATION: " + format_failures(results)})
+                        failing = tuple(r.name for r in results if not r.ok)
+                        repeats = repeats + 1 if failing == last_failures else 1
+                        last_failures = failing
+                        if self.max_repeat_failures and repeats >= self.max_repeat_failures:
+                            why = f"stalled: the same {len(failing)} check(s) failed {repeats} times in a row"
+                            return AgentResult(None, step, False, messages, tool_calls, False, results, why)
+                        messages.append({"role": "user", "content": "OBSERVATION: " + format_failures(results, repeats)})
                         continue
                     return AgentResult(action["final"], step, True, messages, tool_calls, True, results)
                 return AgentResult(action["final"], step, True, messages, tool_calls)

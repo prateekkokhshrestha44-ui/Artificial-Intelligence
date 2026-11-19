@@ -181,3 +181,78 @@ def test_ledger_records_which_checks_failed_but_not_contents(ws):
     agent.run("write note", checks=CHECKS)
     (entry,) = led.recent(kinds=("error",))
     assert "Failed checks" in entry.text and "Status: draft" in entry.text and "PRIVATE-BODY" not in entry.text
+
+
+# ---- stalls: the same failure again and again (found in the first live run of a 3B model) ----------------
+def test_first_failure_has_no_hint_but_a_repeat_does(ws):
+    agent, _ = make(ws, [final("done")] * 3, max_steps=3, max_repeat_failures=None)
+    r = agent.run("x", checks=[FileExists("a.txt")])
+    msgs = [m["content"] for m in r.transcript if m["role"] == "user" and "verification failed" in m["content"]]
+    assert "SAME failure" not in msgs[0]
+    assert "SAME failure" in msgs[1] and "seen 2 times" in msgs[1] and "EXACTLY, character for character" in msgs[1]
+    assert "seen 3 times" in msgs[2]
+
+
+def test_agent_stops_early_when_the_same_checks_keep_failing(ws):
+    agent, backend = make(ws, [final("done")] * 8, max_steps=8)           # default: stop after 3 identical failures
+    r = agent.run("x", checks=[FileExists("a.txt")])
+    assert not r.finished and r.verified is False and r.steps == 3 and len(backend.calls) == 3
+    assert r.stopped_reason == "stalled: the same 1 check(s) failed 3 times in a row"
+
+
+def test_stall_limit_is_configurable_and_can_be_disabled(ws):
+    a1, _ = make(ws, [final("done")] * 8, max_steps=8, max_repeat_failures=2)
+    assert a1.run("x", checks=[FileExists("a.txt")]).steps == 2
+    a2, _ = make(ws, [final("done")] * 5, max_steps=5, max_repeat_failures=None)
+    r = a2.run("x", checks=[FileExists("a.txt")])
+    assert r.steps == 5 and r.stopped_reason is None
+
+
+def test_changing_failures_are_progress_not_a_stall(ws):
+    calls = {"n": 0}
+
+    def alternate_a(_):
+        calls["n"] += 1
+        return calls["n"] % 2 == 0          # fails on calls 1, 3, 5 ...
+
+    def alternate_b(_):
+        return calls["n"] % 2 == 1          # fails on calls 2, 4, 6 ...
+
+    agent, _ = make(ws, [final("done")] * 6, max_steps=6)
+    r = agent.run("x", checks=[Predicate("A", alternate_a), Predicate("B", alternate_b)])
+    assert r.steps == 6 and r.stopped_reason is None      # never 3 IDENTICAL failures in a row
+
+
+def test_a_stalled_run_is_recorded_in_the_ledger_with_the_reason(ws):
+    led = Ledger()
+    agent, _ = make(ws, [final("done")] * 5, ledger=led)
+    agent.run("write note", checks=[FileExists("a.txt")])
+    (entry,) = led.recent(kinds=("error",))
+    assert "Stopped early (stalled" in entry.text and "Failed checks" in entry.text
+
+
+def test_replay_of_the_real_3b_transcript_is_caught_as_a_stall(ws):
+    """The model's actual replies from the first live verify_demo run (qwen2.5-coder:3b)."""
+    wrong_style = "# Kickoff Meeting\n\n**Status:** draft\n\nWe start on Monday.\n\nPlease review and sign up for the meeting."
+    real = [
+        act("write_file", path="Kickoff_Meeting_Notes.txt", content="We start on Monday.\n\nPlease review."),
+        final("Created the file with notes about the kickoff meeting starting on Monday."),
+        act("write_file", path="notes/kickoff-meeting.md", content=wrong_style),
+        final("Created the file with kickoff meeting notes."),
+        act("write_file", path="notes/kickoff-meeting.md", content=wrong_style),
+        final("Created the file with kickoff meeting notes, including 'Status: draft'."),
+        act("write_file", path="notes/kickoff-meeting.md", content=wrong_style),
+        final("Created the file with kickoff meeting notes, including 'Status: draft'."),
+    ]
+    checks = [FileExists("notes/kickoff-meeting.md"), FileMatches("notes/kickoff-meeting.md", r"\A# Kickoff Meeting\n"),
+              FileContains("notes/kickoff-meeting.md", "Status: draft")]
+    agent, _ = make(ws, real, max_steps=8)
+    r = agent.run("Write a note titled Kickoff Meeting that says we start on Monday.", checks=checks)
+
+    assert not r.finished and r.verified is False and r.stopped_reason.startswith("stalled")
+    assert [c.ok for c in r.checks] == [True, True, False]                 # only the exact-text check is unmet
+    feedback = [m["content"] for m in r.transcript if "verification failed" in m["content"]]
+    # 4 verification rounds: A (3 checks), B, B again (hint added), B a third time -> stall, no further message
+    assert len(feedback) == 3
+    assert "SAME failure" not in feedback[0] and "SAME failure" not in feedback[1] and "SAME failure" in feedback[2]
+    assert "3 of 3 checks" in feedback[0] and "1 of 3 checks" in feedback[1]

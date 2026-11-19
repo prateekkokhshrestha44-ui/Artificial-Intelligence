@@ -40,10 +40,11 @@ def run(label: str, with_checks: bool) -> bool:
     print(f"\n=== {label.upper()} ===")
     result = agent.run(TASK, checks=CHECKS if with_checks else None)
     for m in result.transcript[2:]:
-        print(f"  [{m['role']}] {m['content'][:200]}")
+        print(f"  [{m['role']}] {m['content'][:200].replace(chr(10), ' | ')}")
     verdict = run_checks(CHECKS, ws)                      # the same judge for both runs
     ok = all(r.ok for r in verdict)
-    print(f"  model says : finished={result.finished}, steps={result.steps}")
+    print(f"  model says : finished={result.finished}, steps={result.steps}"
+          + (f"  ({result.stopped_reason})" if result.stopped_reason else ""))
     for r in verdict:
         print(f"  CHECK {'PASS' if r.ok else 'FAIL'}: {r.name}")
     return ok
