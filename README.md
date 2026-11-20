@@ -89,3 +89,7 @@ print(result.verified, result.finished)                 # the system's verdict, 
 ```
 
 Try it: `python scripts/verify_demo.py --cpu` runs one task with and without checks.
+
+## HTTP API
+
+Other software can use Lattice over HTTP (tenants, API keys, limits). See `docs/API.md`.

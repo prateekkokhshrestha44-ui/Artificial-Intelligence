@@ -5,9 +5,14 @@ from .gateway import AuditLog, FakeOracle, Gateway, LocalRewriter, Oracle, Rewri
 from .memory import Entry, Ledger, build_memory_tools
 from .skills import DirectorySkillRegistry, Skill, SkillError, SkillRegistry
 from .tools import Tool, ToolError, Workspace, build_default_tools
+from .client import LatticeAPIError, LatticeClient
+from .service import LatticeService
 from .verify import Check, CheckResult, FileContains, FileEquals, FileExists, FileMatches, NoFile, Predicate, run_checks
 
+__version__ = "0.2.0"
+
 __all__ = [
+    "LatticeAPIError", "LatticeClient", "LatticeService", "__version__",
     "Agent", "AgentResult", "AuditLog", "Check", "CheckResult", "FileContains", "FileEquals", "FileExists", "FileMatches", "NoFile", "Predicate", "run_checks", "DirectorySkillRegistry", "Entry", "FakeOracle", "Gateway", "Ledger", "LocalRewriter",
     "ModelBackend", "OllamaBackend", "Oracle", "Rewriter", "ScriptedBackend", "Skill", "SkillError", "SkillRegistry", "Tool",
     "ToolError", "Vocabulary", "Workspace", "build_default_tools", "build_memory_tools", "build_oracle_tool",

@@ -1,0 +1,334 @@
+"""The service layer: everything an HTTP API does, with no HTTP in it.
+
+`LatticeService.handle(method, path, headers, body)` takes plain values and returns `(status, json_dict)`.
+server.py is only a thin adapter around it, so the same logic can later sit behind any web framework,
+a queue worker, or a test, unchanged.
+
+Rules (fail closed):
+  * No API keys configured => the service refuses to be built, unless allow_anonymous=True (local dev only).
+  * Each API key maps to one tenant. A tenant has its OWN workspace and its OWN memory ledger; nothing is shared.
+  * Every input has a limit (body, task text, steps, files, checks). Over a limit => a clear 4xx, never a crash.
+  * Errors are `{"error": {"code": ..., "message": ...}}`. Unexpected errors return a generic 500 with no details.
+  * file_matches (regex) checks are NOT accepted over HTTP: a hostile regex can hang a worker (ReDoS).
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import re
+import threading
+from pathlib import Path
+from typing import Callable, Mapping
+
+from .agent import Agent
+from .backends import ModelBackend
+from .gateway import Gateway, FakeOracle, Vocabulary
+from .memory import Ledger
+from .skills import DirectorySkillRegistry, SkillRegistry
+from .tools import ToolError, Workspace, build_default_tools
+from .verify import FileContains, FileEquals, FileExists, NoFile
+
+API_VERSION = "v1"
+TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+MIN_KEY_LEN = 16
+MAX_BODY_BYTES = 1_000_000
+MEMORY_KINDS = ("decision", "fact", "next_step")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+def _err(status: int, code: str, message: str) -> tuple[int, dict]:
+    return status, {"error": {"code": code, "message": message}}
+
+
+def parse_api_keys(spec: str | Mapping[str, str]) -> dict[str, str]:
+    """Accepts a dict {key: tenant} or the string 'key1:tenant1,key2:tenant2'. Validates both parts."""
+    if isinstance(spec, str):
+        pairs = {}
+        for item in filter(None, (p.strip() for p in spec.split(","))):
+            key, sep, tenant = item.rpartition(":")
+            if not sep:
+                raise ValueError("each API key entry must look like key:tenant")
+            pairs[key] = tenant
+    else:
+        pairs = dict(spec)
+    for key, tenant in pairs.items():
+        if len(key) < MIN_KEY_LEN:
+            raise ValueError(f"API keys must be at least {MIN_KEY_LEN} characters")
+        if not TENANT_RE.match(tenant):
+            raise ValueError("tenant names must match [a-z0-9][a-z0-9_-]{0,63}")
+    return pairs
+
+
+class LatticeService:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        backend_factory: Callable[[], ModelBackend],
+        api_keys: Mapping[str, str] | str | None = None,
+        allow_anonymous: bool = False,
+        skills_dir: str | Path | None = None,
+        max_steps_cap: int = 12,
+        max_concurrent_runs: int = 2,
+        max_task_chars: int = 4000,
+        max_file_bytes: int = 200_000,
+        max_checks: int = 20,
+    ):
+        self.keys = parse_api_keys(api_keys) if api_keys else {}
+        self.allow_anonymous = allow_anonymous
+        if not self.keys and not allow_anonymous:
+            raise ValueError("no API keys configured; refusing to start an open service (use allow_anonymous only for local dev)")
+        self.data_dir = Path(data_dir)
+        self.backend_factory = backend_factory
+        self.skills: SkillRegistry | None = DirectorySkillRegistry(skills_dir) if skills_dir else None
+        self.max_steps_cap = max_steps_cap
+        self.max_task_chars = max_task_chars
+        self.max_file_bytes = max_file_bytes
+        self.max_checks = max_checks
+        self._slots = threading.BoundedSemaphore(max_concurrent_runs)
+        self._guard = threading.Lock()
+        self._ledgers: dict[str, Ledger] = {}
+        self._run_locks: dict[str, threading.Lock] = {}
+
+    # ---- tenants ---------------------------------------------------------------------
+    def _tenant_dir(self, tenant: str) -> Path:
+        d = self.data_dir / "tenants" / tenant
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _workspace(self, tenant: str) -> Workspace:
+        return Workspace(self._tenant_dir(tenant) / "workspace")
+
+    def _ledger(self, tenant: str) -> Ledger:
+        with self._guard:
+            if tenant not in self._ledgers:
+                self._ledgers[tenant] = Ledger(self._tenant_dir(tenant) / "ledger.db")
+            return self._ledgers[tenant]
+
+    def _run_lock(self, tenant: str) -> threading.Lock:
+        with self._guard:
+            return self._run_locks.setdefault(tenant, threading.Lock())
+
+    def close(self) -> None:
+        with self._guard:
+            for ledger in self._ledgers.values():
+                ledger.close()
+            self._ledgers.clear()
+
+    # ---- auth ------------------------------------------------------------------------
+    def _authenticate(self, headers: Mapping[str, str]) -> str:
+        if not self.keys:                       # anonymous dev mode
+            return "dev"
+        auth = ""
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                auth = v
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise ApiError(401, "unauthorized", "missing or malformed Authorization header (use 'Bearer <key>')")
+        found = None
+        for key, tenant in self.keys.items():   # compare against ALL keys, in constant time per key
+            if hmac.compare_digest(key.encode(), token.strip().encode()):
+                found = tenant
+        if found is None:
+            raise ApiError(401, "unauthorized", "invalid API key")
+        return found
+
+    # ---- entry point -----------------------------------------------------------------
+    def handle(self, method: str, path: str, headers: Mapping[str, str], body: bytes = b"") -> tuple[int, dict]:
+        try:
+            path = path.split("?", 1)[0]
+            if method == "GET" and path == f"/{API_VERSION}/health":
+                return 200, {"status": "ok", "version": API_VERSION}
+            if len(body) > MAX_BODY_BYTES:
+                raise ApiError(413, "too_large", f"request body over {MAX_BODY_BYTES} bytes")
+            tenant = self._authenticate(headers)
+            return self._route(method, path, body, tenant)
+        except ApiError as e:
+            return _err(e.status, e.code, e.message)
+        except Exception:                        # never leak internals
+            return _err(500, "internal_error", "internal error")
+
+    def _route(self, method: str, path: str, body: bytes, tenant: str) -> tuple[int, dict]:
+        prefix = f"/{API_VERSION}/"
+        if not path.startswith(prefix):
+            raise ApiError(404, "not_found", "unknown path")
+        route = path[len(prefix):].strip("/")
+        if route == "tasks" and method == "POST":
+            return self._task(tenant, self._json(body))
+        if route == "memory":
+            if method == "GET":
+                return self._memory_list(tenant)
+            if method == "POST":
+                return self._memory_add(tenant, self._json(body))
+        if route == "skills" and method == "GET":
+            return self._skills()
+        if route == "gateway/preview" and method == "POST":
+            return self._preview(tenant, self._json(body))
+        if route == "files" and method == "GET":
+            return self._files_list(tenant)
+        if route.startswith("files/"):
+            rel = route[len("files/"):]
+            if method == "GET":
+                return self._file_get(tenant, rel)
+            if method == "PUT":
+                return self._file_put(tenant, rel, self._json(body))
+        raise ApiError(404, "not_found", "unknown route or method")
+
+    # ---- helpers ---------------------------------------------------------------------
+    @staticmethod
+    def _json(body: bytes) -> dict:
+        try:
+            data = json.loads(body.decode("utf-8") or "null")
+        except (UnicodeDecodeError, ValueError):
+            raise ApiError(400, "invalid_json", "request body is not valid JSON") from None
+        if not isinstance(data, dict):
+            raise ApiError(400, "invalid_json", "request body must be a JSON object")
+        return data
+
+    @staticmethod
+    def _str(data: dict, key: str, limit: int, required: bool = True) -> str:
+        v = data.get(key)
+        if v is None and not required:
+            return ""
+        if not isinstance(v, str) or not v.strip():
+            raise ApiError(400, "invalid_request", f"'{key}' must be a non-empty string")
+        if len(v) > limit:
+            raise ApiError(400, "invalid_request", f"'{key}' is too long (limit {limit} characters)")
+        return v
+
+    def _checks(self, raw) -> list:
+        if raw is None:
+            return []
+        if not isinstance(raw, list) or len(raw) > self.max_checks:
+            raise ApiError(400, "invalid_request", f"'checks' must be a list of at most {self.max_checks} items")
+        out = []
+        for c in raw:
+            if not isinstance(c, dict):
+                raise ApiError(400, "invalid_request", "each check must be an object")
+            t, p = c.get("type"), c.get("path")
+            if not isinstance(p, str) or not p:
+                raise ApiError(400, "invalid_request", "each check needs a 'path' string")
+            if t == "file_exists":
+                out.append(FileExists(p))
+            elif t == "no_file":
+                out.append(NoFile(p))
+            elif t == "file_contains" and isinstance(c.get("text"), str):
+                out.append(FileContains(p, c["text"]))
+            elif t == "file_equals" and isinstance(c.get("expected"), str):
+                out.append(FileEquals(p, c["expected"]))
+            else:
+                raise ApiError(400, "invalid_request",
+                               "check type must be file_exists, no_file, file_contains (text) or file_equals (expected)")
+        return out
+
+    # ---- endpoints -------------------------------------------------------------------
+    def _task(self, tenant: str, data: dict) -> tuple[int, dict]:
+        task = self._str(data, "task", self.max_task_chars)
+        checks = self._checks(data.get("checks"))
+        steps = data.get("max_steps", 8)
+        if not isinstance(steps, int) or isinstance(steps, bool) or not 1 <= steps <= self.max_steps_cap:
+            raise ApiError(400, "invalid_request", f"'max_steps' must be an integer from 1 to {self.max_steps_cap}")
+        use_memory, use_skills = data.get("use_memory", True), data.get("use_skills", True)
+        include_transcript = data.get("include_transcript", False)
+        for name, v in (("use_memory", use_memory), ("use_skills", use_skills), ("include_transcript", include_transcript)):
+            if not isinstance(v, bool):
+                raise ApiError(400, "invalid_request", f"'{name}' must be true or false")
+
+        lock = self._run_lock(tenant)
+        if not lock.acquire(blocking=False):
+            raise ApiError(409, "busy", "this tenant already has a task running; wait for it to finish")
+        try:
+            if not self._slots.acquire(blocking=False):
+                raise ApiError(429, "too_busy", "the server is at its limit of concurrent tasks; retry shortly")
+            try:
+                ws = self._workspace(tenant)
+                agent = Agent(
+                    self.backend_factory(), build_default_tools(ws), max_steps=steps, workspace=ws,
+                    ledger=self._ledger(tenant) if use_memory else None,
+                    skills=self.skills if use_skills else None,
+                )
+                result = agent.run(task, checks=checks or None)
+            finally:
+                self._slots.release()
+        finally:
+            lock.release()
+
+        out = {
+            "answer": result.answer, "finished": result.finished, "verified": result.verified,
+            "steps": result.steps, "tool_calls": result.tool_calls, "stopped_reason": result.stopped_reason,
+            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in result.checks],
+        }
+        if include_transcript:
+            out["transcript"] = result.transcript[2:]
+        return 200, out
+
+    def _memory_list(self, tenant: str) -> tuple[int, dict]:
+        entries = self._ledger(tenant).recent(limit=50)
+        return 200, {"entries": [
+            {"id": e.id, "kind": e.kind, "text": e.text, "source": e.source, "confidence": e.confidence}
+            for e in entries]}
+
+    def _memory_add(self, tenant: str, data: dict) -> tuple[int, dict]:
+        kind = data.get("kind")
+        if kind not in MEMORY_KINDS:
+            raise ApiError(400, "invalid_request", f"'kind' must be one of {list(MEMORY_KINDS)}")
+        text = self._str(data, "text", 1000)
+        return 201, {"id": self._ledger(tenant).add(kind, text, source="api", confidence=0.9)}
+
+    def _skills(self) -> tuple[int, dict]:
+        if self.skills is None:
+            return 200, {"skills": []}
+        return 200, {"skills": [{"name": n, "description": self.skills.get(n).description} for n in self.skills.names()]}
+
+    def _preview(self, tenant: str, data: dict) -> tuple[int, dict]:
+        question = self._str(data, "question", 5000)
+        terms = data.get("terms", [])
+        if not isinstance(terms, list) or len(terms) > 50 or not all(isinstance(t, str) and len(t) <= 100 for t in terms):
+            raise ApiError(400, "invalid_request", "'terms' must be a list of at most 50 short strings")
+        ws = self._workspace(tenant)
+        gw = Gateway(FakeOracle(), vocabulary=Vocabulary.from_workspace(ws.root, extra=terms), approval="never")
+        o = gw.prepare(question)           # pure: nothing is ever sent anywhere by this endpoint
+        return 200, {"decision": o.decision, "text": o.text, "findings": o.findings, "reasons": o.reasons}
+
+    def _files_list(self, tenant: str) -> tuple[int, dict]:
+        root = self._workspace(tenant).root
+        files = sorted(str(p.relative_to(root)).replace("\\", "/") for p in root.rglob("*") if p.is_file())
+        return 200, {"files": files[:1000]}
+
+    def _file_path(self, tenant: str, rel: str) -> Path:
+        if not rel:
+            raise ApiError(400, "invalid_path", "a file path is required")
+        try:
+            return self._workspace(tenant).resolve(rel)
+        except ToolError:
+            raise ApiError(400, "invalid_path", "path is outside the workspace") from None
+
+    def _file_get(self, tenant: str, rel: str) -> tuple[int, dict]:
+        p = self._file_path(tenant, rel)
+        if not p.is_file():
+            raise ApiError(404, "not_found", "no such file")
+        if p.stat().st_size > self.max_file_bytes:
+            raise ApiError(413, "too_large", f"file is over {self.max_file_bytes} bytes")
+        return 200, {"path": rel, "content": p.read_text(encoding="utf-8", errors="replace")}
+
+    def _file_put(self, tenant: str, rel: str, data: dict) -> tuple[int, dict]:
+        p = self._file_path(tenant, rel)
+        content = data.get("content")
+        if not isinstance(content, str):
+            raise ApiError(400, "invalid_request", "'content' must be a string")
+        if len(content.encode("utf-8")) > self.max_file_bytes:
+            raise ApiError(413, "too_large", f"content is over {self.max_file_bytes} bytes")
+        lock = self._run_lock(tenant)
+        if not lock.acquire(blocking=False):
+            raise ApiError(409, "busy", "a task is running for this tenant; try again when it finishes")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        finally:
+            lock.release()
+        return 200, {"path": rel, "bytes": len(content.encode("utf-8"))}

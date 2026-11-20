@@ -9,8 +9,10 @@ Design rules (see the project notes):
 """
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,11 +66,21 @@ def _terms(query: str) -> list[str]:
     return seen
 
 
+def _locked(fn):
+    """Serialise access to the one SQLite connection, so a Ledger is safe to share between threads."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class Ledger:
     def __init__(self, path: str | Path = ":memory:"):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
+        self._lock = threading.RLock()
+        self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
         try:
@@ -88,6 +100,7 @@ class Ledger:
             self.db.commit()
 
     # ---- writing -------------------------------------------------------------------
+    @_locked
     def add(
         self,
         kind: str,
@@ -122,20 +135,24 @@ class Ledger:
             self.supersede(supersedes, new_id)
         return new_id
 
+    @_locked
     def supersede(self, old_id: int, new_id: int) -> None:
         """Mark an old entry as contradicted/replaced. It is kept for audit but never retrieved."""
         self.db.execute("UPDATE entries SET superseded_by=? WHERE id=?", (new_id, old_id))
         self.db.commit()
 
     # ---- reading -------------------------------------------------------------------
+    @_locked
     def get(self, entry_id: int) -> Entry | None:
         row = self.db.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
         return Entry(**row) if row else None
 
+    @_locked
     def count(self, include_superseded: bool = False) -> int:
         sql = "SELECT COUNT(*) FROM entries" + ("" if include_superseded else " WHERE superseded_by IS NULL")
         return self.db.execute(sql).fetchone()[0]
 
+    @_locked
     def recent(self, limit: int = 10, kinds: tuple[str, ...] | None = None) -> list[Entry]:
         sql, params = "SELECT * FROM entries WHERE superseded_by IS NULL", []
         if kinds:
@@ -144,6 +161,7 @@ class Ledger:
         sql += " ORDER BY id DESC LIMIT ?"
         return [Entry(**r) for r in self.db.execute(sql, params + [limit])]
 
+    @_locked
     def search(self, query: str, limit: int = 5, kinds: tuple[str, ...] | None = None) -> list[Entry]:
         terms = _terms(query)
         if not terms:
@@ -171,6 +189,7 @@ class Ledger:
         scored = sorted(rows, key=lambda r: (-sum(t in r["text"].lower() for t in terms), -r["id"]))
         return [Entry(**r) for r in scored[:limit]]
 
+    @_locked
     def close(self) -> None:
         self.db.close()
 

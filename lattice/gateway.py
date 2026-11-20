@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -284,15 +285,17 @@ class AuditLog:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else None
         self.events: list[dict] = []
+        self._lock = threading.Lock()
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def write(self, **event) -> None:
         event = {"ts": round(time.time(), 3), **event}
-        self.events.append(event)
-        if self.path:
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        with self._lock:
+            self.events.append(event)
+            if self.path:
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
 Approver = Callable[[Outbound], bool]

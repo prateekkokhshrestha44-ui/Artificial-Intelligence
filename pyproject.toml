@@ -1,9 +1,12 @@
 [project]
 name = "lattice"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first agent with skills, project memory, and a privacy-gated knowledge oracle"
 requires-python = ">=3.10"
 dependencies = []
+
+[project.scripts]
+lattice-server = "lattice.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest"]
