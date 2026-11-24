@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import urllib.error
 import urllib.request
 
 SYSTEM_PROMPT = (
@@ -23,7 +25,9 @@ SYSTEM_PROMPT = (
 
 
 class OracleError(Exception):
-    pass
+    """A provider failure. Its message is written by this module and never contains the key or any request
+    text, so the gateway may show it to the user (`safe_detail`)."""
+    safe_detail = True
 
 
 class OpenAICompatOracle:
@@ -66,8 +70,19 @@ class OpenAICompatOracle:
             method="POST",
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._key}"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:     # errors propagate; the key is not in them
-            data = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            hint = {401: " (the API key was rejected)", 402: " (account balance?)", 404: " (check the model name)",
+                    429: " (rate limited; retry later)"}.get(e.code, "")
+            raise OracleError(f"the provider returned HTTP {e.code}{hint}") from None
+        except (TimeoutError, socket.timeout):
+            raise OracleError(f"the provider did not answer within {self.timeout:g}s") from None
+        except urllib.error.URLError as e:
+            raise OracleError(f"could not reach the provider: {type(e.reason).__name__}: {e.reason}") from None
+        except ValueError:
+            raise OracleError("the provider's reply was not valid JSON") from None
         try:
             text = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):

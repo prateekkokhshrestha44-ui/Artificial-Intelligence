@@ -429,8 +429,9 @@ class Gateway:
         try:
             answer = self.oracle.ask(out.text)
         except Exception as e:
-            self.audit.write(status="oracle_error", outbound=out.text, error=type(e).__name__, **base)
-            return GatewayResult("oracle_error", out, detail=type(e).__name__)
+            self.audit.write(status="oracle_error", outbound=out.text, error=(str(e) if getattr(e, "safe_detail", False) else type(e).__name__), **base)
+            detail = f"{type(e).__name__}: {e}" if getattr(e, "safe_detail", False) else type(e).__name__
+            return GatewayResult("oracle_error", out, detail=detail)
 
         self.audit.write(status="answered", outbound=out.text, response=answer[:2000], **base)
         return GatewayResult("answered", out, answer=answer)

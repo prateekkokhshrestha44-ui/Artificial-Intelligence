@@ -88,3 +88,20 @@ def test_provider_failure_is_a_clean_oracle_error_without_the_key(tmp_path):
         srv.shutdown()
     assert r.status == "oracle_error" and "sekret" not in r.detail
     assert "sekret" not in (tmp_path / "a.jsonl").read_text()
+
+
+def test_failure_reasons_are_visible_but_safe(tmp_path):
+    srv, url = serve({"error": "no"}, status=401)
+    try:
+        gw = Gateway(OpenAICompatOracle(url, "m", api_key="sekret-key-123"), approver=lambda out: True,
+                     audit=AuditLog(tmp_path / "a.jsonl"))
+        r = gw.ask("What is the syntax for async context managers in Python?")
+    finally:
+        srv.shutdown()
+    assert "HTTP 401" in r.detail and "sekret" not in r.detail
+
+
+def test_unreachable_host_reports_reason():
+    o = OpenAICompatOracle("http://127.0.0.1:9", "m", api_key="k" * 20, timeout=2)
+    with pytest.raises(OracleError, match="could not reach"):
+        o.ask("q")
