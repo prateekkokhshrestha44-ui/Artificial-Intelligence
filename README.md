@@ -106,3 +106,5 @@ Model names change; override with `--model NAME` or `DEEPSEEK_MODEL` (default `d
 `OpenAICompatOracle` works with any provider that offers the standard chat-completions API.
 
 See also `docs/SCALING.md` (deployment and growth) and the Dockerfile.
+
+Full local-agent + external-oracle run: `python scripts/wire_demo.py --cpu` (you approve each send).

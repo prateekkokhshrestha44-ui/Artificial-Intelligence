@@ -43,7 +43,7 @@ def build_spec() -> dict:
                 "TaskRequest": {"type": "object", "required": ["task"], "properties": {
                     "task": {"type": "string"}, "checks": {"type": "array", "items": _ref("Check")},
                     "max_steps": {"type": "integer", "minimum": 1}, "use_memory": {"type": "boolean"},
-                    "use_skills": {"type": "boolean"}, "include_transcript": {"type": "boolean"}}},
+                    "use_skills": {"type": "boolean"}, "use_external": {"type": "boolean", "description": "let the agent ask the server's external model, through the privacy gateway"}, "include_transcript": {"type": "boolean"}}},
                 "TaskResult": {"type": "object", "properties": {
                     "answer": {"type": "string"}, "finished": {"type": "boolean", "description": "the model said it was done"},
                     "verified": {"type": "boolean", "nullable": True, "description": "your checks passed, decided by code"},
@@ -68,6 +68,7 @@ def build_spec() -> dict:
             "/v1/memory": {
                 "get": _op("List recent memory entries"),
                 "post": _op("Add a memory entry", _ref("MemoryAdd"), ok="201", errors=("400", "401"))},
+            "/v1/audit": {"get": _op("Last 50 external-question events for this tenant (what was sent, what was blocked)")},
             "/v1/skills": {"get": _op("List available skills")},
             "/v1/gateway/preview": {"post": _op("Show what the privacy gateway would let out (sends nothing)", _ref("PreviewRequest"), errors=("400", "401"))},
             "/v1/files": {"get": _op("List workspace files")},

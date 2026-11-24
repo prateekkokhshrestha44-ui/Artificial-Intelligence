@@ -124,3 +124,61 @@ def test_client_run_job_over_real_http(tmp_path):
         assert c.run_job("x", poll=0.05)["finished"] is True
     finally:
         srv.shutdown(); srv.server_close()
+
+
+# ---- external knowledge through the API ------------------------------------------------------
+from lattice import FakeOracle  # noqa: E402
+
+
+def ask(q):
+    return json.dumps({"tool": "ask_external", "args": {"question": q}})
+
+
+def ext_service(tmp_path, question, policy="clean_only", oracle=None):
+    oracle = oracle or FakeOracle("An index speeds up lookups.")
+    backend = lambda: ScriptedBackend([ask(question), final])
+    svc = LatticeService(tmp_path, backend, api_keys={KA: "acme", KB: "globex"}, oracle_factory=lambda: oracle, external_policy=policy)
+    return svc, oracle
+
+
+def test_external_is_off_unless_requested_and_configured(tmp_path):
+    svc, oracle = ext_service(tmp_path, "What is an SQL index used for in databases?")
+    call(svc, "POST", "/v1/tasks", body={"task": "x"})                      # use_external not set
+    assert oracle.received == []
+    plain = LatticeService(tmp_path / "p", lambda: ScriptedBackend([final]), api_keys={KA: "acme"})
+    assert call(plain, "POST", "/v1/tasks", body={"task": "x", "use_external": True})[0] == 400
+
+
+def test_clean_question_goes_out_and_is_audited(tmp_path):
+    svc, oracle = ext_service(tmp_path, "What is an SQL index used for in databases?")
+    status, out = call(svc, "POST", "/v1/tasks", body={"task": "x", "use_external": True, "include_transcript": True})
+    assert status == 200 and oracle.received == ["What is an SQL index used for in databases?"]
+    assert "EXTERNAL REFERENCE" in json.dumps(out["transcript"])
+    events = call(svc, "GET", "/v1/audit")[1]["events"]
+    assert events[-1]["status"] == "answered"
+
+
+def test_identifying_question_is_not_sent_under_clean_only(tmp_path):
+    svc, oracle = ext_service(tmp_path, "Why does PaymentProcessor in billing.py fail on host 10.1.2.3?")
+    call(svc, "PUT", "/v1/files/billing.py", body={"content": "class PaymentProcessor: pass"})
+    call(svc, "POST", "/v1/tasks", body={"task": "x", "use_external": True})
+    assert oracle.received == []
+    assert call(svc, "GET", "/v1/audit")[1]["events"][-1]["status"] in ("blocked", "denied")
+
+
+def test_allow_abstracted_sends_only_the_abstracted_text(tmp_path):
+    q = "Why does PostgreSQL ignore my index when PaymentProcessor calls it from 10.1.2.3?"
+    svc, oracle = ext_service(tmp_path, q, policy="allow_abstracted")
+    call(svc, "PUT", "/v1/files/billing.py", body={"content": "class PaymentProcessor: pass"})
+    call(svc, "POST", "/v1/tasks", body={"task": "x", "use_external": True})
+    sent = " ".join(oracle.received)
+    assert oracle.received and "PaymentProcessor" not in sent and "10.1.2.3" not in sent
+
+
+def test_audit_is_per_tenant_and_policy_is_validated(tmp_path):
+    svc, _ = ext_service(tmp_path, "What is an SQL index used for in databases?")
+    call(svc, "POST", "/v1/tasks", body={"task": "x", "use_external": True})
+    assert call(svc, "GET", "/v1/audit", HB)[1]["events"] == []
+    assert call(svc, "GET", "/v1/audit", {})[0] == 401
+    with pytest.raises(ValueError):
+        LatticeService(tmp_path / "z", lambda: None, api_keys={KA: "a"}, external_policy="yolo")

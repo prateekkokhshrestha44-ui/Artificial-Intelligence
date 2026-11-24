@@ -26,7 +26,7 @@ from typing import Callable, Mapping
 
 from .agent import Agent
 from .backends import ModelBackend
-from .gateway import Gateway, FakeOracle, Vocabulary
+from .gateway import AuditLog, Gateway, FakeOracle, Oracle, Vocabulary, build_oracle_tool
 from .memory import Ledger
 from .skills import DirectorySkillRegistry, SkillRegistry
 from .tools import ToolError, Workspace, build_default_tools
@@ -83,7 +83,12 @@ class LatticeService:
         max_checks: int = 20,
         max_queued_jobs: int = 50,
         max_jobs_kept: int = 500,
+        oracle_factory: Callable[[], Oracle] | None = None,
+        external_policy: str = "clean_only",
     ):
+        if external_policy not in ("clean_only", "allow_abstracted"):
+            raise ValueError("external_policy must be 'clean_only' or 'allow_abstracted'")
+        self.oracle_factory, self.external_policy = oracle_factory, external_policy
         self.keys = parse_api_keys(api_keys) if api_keys else {}
         self.allow_anonymous = allow_anonymous
         if not self.keys and not allow_anonymous:
@@ -182,6 +187,8 @@ class LatticeService:
                 return self._memory_list(tenant)
             if method == "POST":
                 return self._memory_add(tenant, self._json(body))
+        if route == "audit" and method == "GET":
+            return self._audit(tenant)
         if route == "skills" and method == "GET":
             return self._skills()
         if route == "gateway/preview" and method == "POST":
@@ -251,18 +258,45 @@ class LatticeService:
         if not isinstance(steps, int) or isinstance(steps, bool) or not 1 <= steps <= self.max_steps_cap:
             raise ApiError(400, "invalid_request", f"'max_steps' must be an integer from 1 to {self.max_steps_cap}")
         opts = {}
-        for name, default in (("use_memory", True), ("use_skills", True), ("include_transcript", False)):
+        for name, default in (("use_memory", True), ("use_skills", True), ("include_transcript", False), ("use_external", False)):
             v = data.get(name, default)
             if not isinstance(v, bool):
                 raise ApiError(400, "invalid_request", f"'{name}' must be true or false")
             opts[name] = v
         return {"task": task, "checks": checks, "steps": steps, **opts}
 
+    def _gateway(self, tenant: str, ws: Workspace) -> Gateway:
+        """The only door to the outside for this tenant. Operator policy decides what may leave:
+        clean_only = send only questions where nothing identifying was found; allow_abstracted = also send
+        questions after identifying parts were replaced. Blocked questions never leave, under either policy."""
+        allow = {"allow"} if self.external_policy == "clean_only" else {"allow", "abstracted"}
+        return Gateway(
+            self.oracle_factory(), vocabulary=Vocabulary.from_workspace(ws.root),
+            approver=lambda out: out.decision in allow, approval="always",
+            audit=AuditLog(self._tenant_dir(tenant) / "audit.jsonl"),
+        )
+
+    def _audit(self, tenant: str) -> tuple[int, dict]:
+        path = self._tenant_dir(tenant) / "audit.jsonl"
+        events = []
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]:
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    pass
+        return 200, {"events": events}
+
     def _execute(self, tenant: str, req: dict) -> dict:
         """Run one validated task. The caller must hold the tenant's run lock."""
         ws = self._workspace(tenant)
+        tools = build_default_tools(ws)
+        if req["use_external"]:
+            if self.oracle_factory is None:
+                raise ApiError(400, "not_configured", "this server has no external knowledge provider configured")
+            tools.update(build_oracle_tool(self._gateway(tenant, ws)))
         agent = Agent(
-            self.backend_factory(), build_default_tools(ws), max_steps=req["steps"], workspace=ws,
+            self.backend_factory(), tools, max_steps=req["steps"], workspace=ws,
             ledger=self._ledger(tenant) if req["use_memory"] else None,
             skills=self.skills if req["use_skills"] else None,
         )
