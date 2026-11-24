@@ -1,0 +1,9 @@
+.git
+.venv
+.lattice
+lattice_data
+workspace*
+*.patch
+__pycache__
+.pytest_cache
+tests

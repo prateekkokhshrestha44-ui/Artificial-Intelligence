@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--model", default="qwen2.5-coder:3b")
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--ollama-host", default=os.environ.get("LATTICE_OLLAMA_HOST", "http://localhost:11434"))
+    ap.add_argument("--max-concurrent", type=int, default=2)
     ap.add_argument("--skills", default=None)
     ap.add_argument("--keys-file", default=None)
     ap.add_argument("--dev-anonymous", action="store_true")
@@ -82,8 +84,8 @@ def main(argv: list[str] | None = None) -> int:
         keys = json.loads(Path(a.keys_file).read_text(encoding="utf-8"))
     try:
         service = LatticeService(
-            a.data_dir, lambda: OllamaBackend(model=a.model, num_gpu=0 if a.cpu else None),
-            api_keys=keys or None, allow_anonymous=a.dev_anonymous, skills_dir=a.skills)
+            a.data_dir, lambda: OllamaBackend(model=a.model, host=a.ollama_host, num_gpu=0 if a.cpu else None),
+            api_keys=keys or None, allow_anonymous=a.dev_anonymous, skills_dir=a.skills, max_concurrent_runs=a.max_concurrent)
         srv = build_server(service, a.host, a.port)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)

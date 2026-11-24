@@ -9,6 +9,7 @@ Rules (fail closed):
   * Each API key maps to one tenant. A tenant has its OWN workspace and its OWN memory ledger; nothing is shared.
   * Every input has a limit (body, task text, steps, files, checks). Over a limit => a clear 4xx, never a crash.
   * Errors are `{"error": {"code": ..., "message": ...}}`. Unexpected errors return a generic 500 with no details.
+  * Long tasks: POST /v1/jobs returns a job id at once; poll GET /v1/jobs/<id>. Jobs are in memory (a restart forgets them).
   * file_matches (regex) checks are NOT accepted over HTTP: a hostile regex can hang a worker (ReDoS).
 """
 from __future__ import annotations
@@ -16,7 +17,10 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import secrets
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -77,6 +81,8 @@ class LatticeService:
         max_task_chars: int = 4000,
         max_file_bytes: int = 200_000,
         max_checks: int = 20,
+        max_queued_jobs: int = 50,
+        max_jobs_kept: int = 500,
     ):
         self.keys = parse_api_keys(api_keys) if api_keys else {}
         self.allow_anonymous = allow_anonymous
@@ -93,6 +99,9 @@ class LatticeService:
         self._guard = threading.Lock()
         self._ledgers: dict[str, Ledger] = {}
         self._run_locks: dict[str, threading.Lock] = {}
+        self.max_queued_jobs, self.max_jobs_kept = max_queued_jobs, max_jobs_kept
+        self._jobs: dict[str, dict] = {}
+        self._pool = ThreadPoolExecutor(max_workers=max_concurrent_runs, thread_name_prefix="lattice-job")
 
     # ---- tenants ---------------------------------------------------------------------
     def _tenant_dir(self, tenant: str) -> Path:
@@ -114,6 +123,7 @@ class LatticeService:
             return self._run_locks.setdefault(tenant, threading.Lock())
 
     def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
         with self._guard:
             for ledger in self._ledgers.values():
                 ledger.close()
@@ -144,6 +154,9 @@ class LatticeService:
             path = path.split("?", 1)[0]
             if method == "GET" and path == f"/{API_VERSION}/health":
                 return 200, {"status": "ok", "version": API_VERSION}
+            if method == "GET" and path == f"/{API_VERSION}/openapi.json":
+                from .openapi import build_spec
+                return 200, build_spec()
             if len(body) > MAX_BODY_BYTES:
                 raise ApiError(413, "too_large", f"request body over {MAX_BODY_BYTES} bytes")
             tenant = self._authenticate(headers)
@@ -160,6 +173,10 @@ class LatticeService:
         route = path[len(prefix):].strip("/")
         if route == "tasks" and method == "POST":
             return self._task(tenant, self._json(body))
+        if route == "jobs" and method == "POST":
+            return self._job_submit(tenant, self._json(body))
+        if route.startswith("jobs/") and method == "GET":
+            return self._job_get(tenant, route[len("jobs/"):])
         if route == "memory":
             if method == "GET":
                 return self._memory_list(tenant)
@@ -227,18 +244,40 @@ class LatticeService:
         return out
 
     # ---- endpoints -------------------------------------------------------------------
-    def _task(self, tenant: str, data: dict) -> tuple[int, dict]:
+    def _parse_task(self, data: dict) -> dict:
         task = self._str(data, "task", self.max_task_chars)
         checks = self._checks(data.get("checks"))
         steps = data.get("max_steps", 8)
         if not isinstance(steps, int) or isinstance(steps, bool) or not 1 <= steps <= self.max_steps_cap:
             raise ApiError(400, "invalid_request", f"'max_steps' must be an integer from 1 to {self.max_steps_cap}")
-        use_memory, use_skills = data.get("use_memory", True), data.get("use_skills", True)
-        include_transcript = data.get("include_transcript", False)
-        for name, v in (("use_memory", use_memory), ("use_skills", use_skills), ("include_transcript", include_transcript)):
+        opts = {}
+        for name, default in (("use_memory", True), ("use_skills", True), ("include_transcript", False)):
+            v = data.get(name, default)
             if not isinstance(v, bool):
                 raise ApiError(400, "invalid_request", f"'{name}' must be true or false")
+            opts[name] = v
+        return {"task": task, "checks": checks, "steps": steps, **opts}
 
+    def _execute(self, tenant: str, req: dict) -> dict:
+        """Run one validated task. The caller must hold the tenant's run lock."""
+        ws = self._workspace(tenant)
+        agent = Agent(
+            self.backend_factory(), build_default_tools(ws), max_steps=req["steps"], workspace=ws,
+            ledger=self._ledger(tenant) if req["use_memory"] else None,
+            skills=self.skills if req["use_skills"] else None,
+        )
+        result = agent.run(req["task"], checks=req["checks"] or None)
+        out = {
+            "answer": result.answer, "finished": result.finished, "verified": result.verified,
+            "steps": result.steps, "tool_calls": result.tool_calls, "stopped_reason": result.stopped_reason,
+            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in result.checks],
+        }
+        if req["include_transcript"]:
+            out["transcript"] = result.transcript[2:]
+        return out
+
+    def _task(self, tenant: str, data: dict) -> tuple[int, dict]:
+        req = self._parse_task(data)
         lock = self._run_lock(tenant)
         if not lock.acquire(blocking=False):
             raise ApiError(409, "busy", "this tenant already has a task running; wait for it to finish")
@@ -246,26 +285,49 @@ class LatticeService:
             if not self._slots.acquire(blocking=False):
                 raise ApiError(429, "too_busy", "the server is at its limit of concurrent tasks; retry shortly")
             try:
-                ws = self._workspace(tenant)
-                agent = Agent(
-                    self.backend_factory(), build_default_tools(ws), max_steps=steps, workspace=ws,
-                    ledger=self._ledger(tenant) if use_memory else None,
-                    skills=self.skills if use_skills else None,
-                )
-                result = agent.run(task, checks=checks or None)
+                return 200, self._execute(tenant, req)
             finally:
                 self._slots.release()
         finally:
             lock.release()
 
-        out = {
-            "answer": result.answer, "finished": result.finished, "verified": result.verified,
-            "steps": result.steps, "tool_calls": result.tool_calls, "stopped_reason": result.stopped_reason,
-            "checks": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in result.checks],
-        }
-        if include_transcript:
-            out["transcript"] = result.transcript[2:]
-        return 200, out
+    # ---- background jobs (for tasks that take minutes) -------------------------------
+    def _job_submit(self, tenant: str, data: dict) -> tuple[int, dict]:
+        req = self._parse_task(data)
+        with self._guard:
+            if any(j["tenant"] == tenant and j["status"] in ("queued", "running") for j in self._jobs.values()):
+                raise ApiError(409, "busy", "this tenant already has a job queued or running")
+            if sum(j["status"] == "queued" for j in self._jobs.values()) >= self.max_queued_jobs:
+                raise ApiError(429, "queue_full", "the job queue is full; retry later")
+            job_id = secrets.token_urlsafe(12)
+            self._jobs[job_id] = {"tenant": tenant, "status": "queued", "submitted": time.time()}
+            self._evict_old_jobs()
+        self._pool.submit(self._job_worker, job_id, tenant, req)
+        return 202, {"job_id": job_id, "status": "queued"}
+
+    def _job_worker(self, job_id: str, tenant: str, req: dict) -> None:
+        lock = self._run_lock(tenant)
+        with lock:                                        # waits for an in-flight direct task or file write
+            self._jobs[job_id]["status"] = "running"
+            try:
+                result = self._execute(tenant, req)
+                update = {"status": "done", "result": result}
+            except Exception:
+                update = {"status": "failed", "error": {"code": "internal_error", "message": "the task crashed"}}
+        with self._guard:
+            self._jobs[job_id].update(update, finished=time.time())
+
+    def _evict_old_jobs(self) -> None:           # caller holds _guard; keep memory bounded
+        done = sorted((j["finished"], k) for k, j in self._jobs.items() if "finished" in j)
+        while len(self._jobs) > self.max_jobs_kept and done:
+            self._jobs.pop(done.pop(0)[1], None)
+
+    def _job_get(self, tenant: str, job_id: str) -> tuple[int, dict]:
+        with self._guard:
+            job = self._jobs.get(job_id)
+            if job is None or job["tenant"] != tenant:       # other tenants' jobs look like they don't exist
+                raise ApiError(404, "not_found", "no such job")
+            return 200, {"job_id": job_id, **{k: v for k, v in job.items() if k in ("status", "result", "error")}}
 
     def _memory_list(self, tenant: str) -> tuple[int, dict]:
         entries = self._ledger(tenant).recent(limit=50)

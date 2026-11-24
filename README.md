@@ -104,3 +104,5 @@ The knowledge oracle can be a real provider. The key lives only in an environmen
 Every question still goes through the privacy gateway and you approve exactly what is sent.
 Model names change; override with `--model NAME` or `DEEPSEEK_MODEL` (default `deepseek-flash`).
 `OpenAICompatOracle` works with any provider that offers the standard chat-completions API.
+
+See also `docs/SCALING.md` (deployment and growth) and the Dockerfile.

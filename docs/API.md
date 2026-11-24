@@ -14,6 +14,8 @@ tenants have separate files and separate memory.
 |---|---|
 | GET `/v1/health` | liveness, no auth |
 | POST `/v1/tasks` | run a task: `{task, checks?, max_steps?, use_memory?, use_skills?, include_transcript?}` |
+| POST `/v1/jobs`, GET `/v1/jobs/<id>` | same body as tasks, but returns `202 {job_id}` at once; poll until `status` is `done` or `failed` |
+| GET `/v1/openapi.json` | machine-readable API description (no auth); generate clients from it |
 | GET / POST `/v1/memory` | list / add (`kind`: decision, fact, next_step; stored with source `api`) |
 | GET `/v1/skills` | skills available |
 | POST `/v1/gateway/preview` | `{question, terms?}` -> what WOULD leave the machine (nothing is sent) |
@@ -24,9 +26,9 @@ Checks: `{"type":"file_exists|no_file","path":..}`, `{"type":"file_contains","pa
 A task response has `finished` (the model said done) and `verified` (your checks passed, decided by code).
 
 Errors: `{"error":{"code","message"}}` with 400 invalid, 401 auth, 404, 409 tenant busy, 413 too large,
-429 server at its concurrent-task limit, 500 generic (no internals).
+429 server at its concurrent-task limit or job queue full, 500 generic (no internals).
 
-Python: `LatticeClient("http://127.0.0.1:8765", key).run_task("...", checks=[...])`.
+Python: `LatticeClient(...).run_job("...")` waits for a background job; `LatticeClient("http://127.0.0.1:8765", key).run_task("...", checks=[...])`.
 
 Scaling notes: one task per tenant at a time, a global cap on concurrent tasks; state is per-tenant on disk,
 so tenants can be sharded across processes. Next steps: a job queue for long tasks, TLS via a reverse proxy.

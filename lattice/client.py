@@ -42,3 +42,19 @@ class LatticeClient:
     def files(self): return self._call("GET", "/v1/files")["files"]
     def read_file(self, path: str): return self._call("GET", f"/v1/files/{path}")["content"]
     def write_file(self, path: str, content: str): return self._call("PUT", f"/v1/files/{path}", {"content": content})
+
+    def start_job(self, task: str, **options): return self._call("POST", "/v1/jobs", {"task": task, **options})["job_id"]
+    def job(self, job_id: str): return self._call("GET", f"/v1/jobs/{job_id}")
+
+    def run_job(self, task: str, poll: float = 1.0, timeout: float = 3600, **options):
+        """Start a background job and wait for it. Returns the same result dict as run_task."""
+        import time
+        job_id, deadline = self.start_job(task, **options), time.time() + timeout
+        while time.time() < deadline:
+            j = self.job(job_id)
+            if j["status"] == "done":
+                return j["result"]
+            if j["status"] == "failed":
+                raise LatticeAPIError(500, j["error"]["code"], j["error"]["message"])
+            time.sleep(poll)
+        raise TimeoutError(f"job {job_id} did not finish within {timeout:g}s")
