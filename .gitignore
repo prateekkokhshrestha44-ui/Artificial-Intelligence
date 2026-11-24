@@ -13,3 +13,4 @@ workspace/
 *.patch
 *.bundle
 workspace_*/
+lattice_data/

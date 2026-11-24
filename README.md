@@ -93,3 +93,14 @@ Try it: `python scripts/verify_demo.py --cpu` runs one task with and without che
 ## HTTP API
 
 Other software can use Lattice over HTTP (tenants, API keys, limits). See `docs/API.md`.
+
+## Real external model (DeepSeek)
+
+The knowledge oracle can be a real provider. The key lives only in an environment variable:
+
+    set DEEPSEEK_API_KEY=your-key        (Windows cmd; use export on Linux/macOS)
+    python scripts/deepseek_demo.py "Why does PostgreSQL ignore my index?"
+
+Every question still goes through the privacy gateway and you approve exactly what is sent.
+Model names change; override with `--model NAME` or `DEEPSEEK_MODEL` (default `deepseek-flash`).
+`OpenAICompatOracle` works with any provider that offers the standard chat-completions API.
