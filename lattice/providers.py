@@ -107,7 +107,8 @@ def _is_local(url: str) -> bool:
     return url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
 
 
-def build_oracle(url: str | None = None, model: str | None = None, key_env: str | None = None) -> OpenAICompatOracle:
+def build_oracle(url: str | None = None, model: str | None = None, key_env: str | None = None,
+                 timeout: float | None = None) -> OpenAICompatOracle:
     """DeepSeek by default. With `url`, any provider that offers the standard chat-completions API
     (Groq, OpenRouter, a local Ollama at http://localhost:11434/v1, ...). The key is read from the environment
     variable named by `key_env` (default ORACLE_API_KEY), never passed on a command line. A local server needs no
@@ -120,4 +121,6 @@ def build_oracle(url: str | None = None, model: str | None = None, key_env: str 
     key = os.environ.get(key_env, "").strip()
     if not key and _is_local(url):
         key = "local"
-    return OpenAICompatOracle(url, model, api_key=key or None, key_env=key_env)
+    if timeout is None:                     # a local model on CPU can need minutes; hosted providers answer fast
+        timeout = 300 if _is_local(url) else 60
+    return OpenAICompatOracle(url, model, api_key=key or None, key_env=key_env, timeout=timeout)

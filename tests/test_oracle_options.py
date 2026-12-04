@@ -34,3 +34,10 @@ def test_plain_http_to_a_remote_host_is_still_refused(monkeypatch):
     monkeypatch.setenv("ORACLE_API_KEY", "k" * 20)
     with pytest.raises(ValueError):
         build_oracle("http://example.com/v1", "m")
+
+
+def test_local_servers_get_a_longer_timeout_than_hosted_ones(monkeypatch):
+    monkeypatch.setenv("ORACLE_API_KEY", "k" * 20)
+    assert build_oracle("http://localhost:11434/v1", "m").timeout == 300
+    assert build_oracle("https://api.example.com/v1", "m").timeout == 60
+    assert build_oracle("https://api.example.com/v1", "m", timeout=5).timeout == 5
