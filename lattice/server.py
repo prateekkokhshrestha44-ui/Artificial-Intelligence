@@ -9,6 +9,7 @@ Without keys the server refuses to start, unless you pass --dev-anonymous AND bi
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import secrets
@@ -17,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .backends import OllamaBackend
-from .providers import DeepSeekOracle
+from .providers import build_oracle
 from .service import MAX_BODY_BYTES, LatticeService
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
@@ -70,7 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="qwen2.5-coder:3b")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--ollama-host", default=os.environ.get("LATTICE_OLLAMA_HOST", "http://localhost:11434"))
-    ap.add_argument("--external", choices=["deepseek"], help="enable an external knowledge provider (key from its env var)")
+    ap.add_argument("--external", choices=["deepseek", "custom"], help="enable an external knowledge provider: deepseek (key in DEEPSEEK_API_KEY) or custom (needs --oracle-url)")
+    ap.add_argument("--oracle-url", help="base URL of an OpenAI-compatible provider, e.g. https://api.groq.com/openai/v1")
+    ap.add_argument("--oracle-model", help="model name at that provider")
+    ap.add_argument("--oracle-key-env", help="name of the environment variable holding that provider's key (default ORACLE_API_KEY)")
     ap.add_argument("--external-policy", choices=["clean_only", "allow_abstracted"], default="clean_only")
     ap.add_argument("--max-concurrent", type=int, default=2)
     ap.add_argument("--skills", default=None)
@@ -87,9 +91,12 @@ def main(argv: list[str] | None = None) -> int:
         keys = json.loads(Path(a.keys_file).read_text(encoding="utf-8"))
     try:
         oracle_factory = None
-        if a.external == "deepseek":
-            DeepSeekOracle()                       # fail now if the key is missing, not in the middle of a task
-            oracle_factory = DeepSeekOracle
+        if a.external:
+            if a.external == "custom" and not a.oracle_url:
+                raise ValueError("--external custom needs --oracle-url")
+            url = a.oracle_url if a.external == "custom" else None
+            oracle_factory = functools.partial(build_oracle, url, a.oracle_model, a.oracle_key_env)
+            oracle_factory()                       # fail now if the key or model is missing, not in the middle of a task
         service = LatticeService(
             a.data_dir, lambda: OllamaBackend(model=a.model, host=a.ollama_host, num_gpu=0 if a.cpu else None),
             api_keys=keys or None, allow_anonymous=a.dev_anonymous, skills_dir=a.skills, max_concurrent_runs=a.max_concurrent,

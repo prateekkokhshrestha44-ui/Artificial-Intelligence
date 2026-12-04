@@ -11,10 +11,11 @@ import sys
 
 from lattice import AuditLog, Gateway, Vocabulary
 from lattice.gateway import console_approver
-from lattice.providers import DeepSeekOracle
+from lattice.providers import build_oracle
 
 argv = sys.argv[1:]
 workspace, terms, model, questions = None, [], None, []
+oracle_url = oracle_key_env = None
 i = 0
 while i < len(argv):
     if argv[i] == "--workspace":
@@ -23,15 +24,20 @@ while i < len(argv):
         terms.append(argv[i + 1]); i += 2
     elif argv[i] == "--model":
         model, i = argv[i + 1], i + 2
+    elif argv[i] == "--oracle-url":
+        oracle_url, i = argv[i + 1], i + 2
+    elif argv[i] == "--oracle-key-env":
+        oracle_key_env, i = argv[i + 1], i + 2
     elif argv[i].startswith("--"):
-        sys.exit(f"unknown option {argv[i]!r}. Options: --workspace PATH, --term WORD, --model NAME")
+        sys.exit(f"unknown option {argv[i]!r}. Options: --workspace PATH, --term WORD, --model NAME, "
+                 "--oracle-url URL (with --model), --oracle-key-env VAR")
     else:
         questions.append(argv[i]); i += 1
 if not questions:
     sys.exit("give at least one question in quotes")
 
 try:
-    oracle = DeepSeekOracle(model=model)
+    oracle = build_oracle(oracle_url, model, oracle_key_env)
 except ValueError as e:
     sys.exit(f"error: {e}")
 

@@ -101,3 +101,23 @@ class DeepSeekOracle(OpenAICompatOracle):
             model=model or os.environ.get("DEEPSEEK_MODEL", "deepseek-flash"),
             api_key=api_key, key_env="DEEPSEEK_API_KEY", **kw,
         )
+
+
+def _is_local(url: str) -> bool:
+    return url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
+
+
+def build_oracle(url: str | None = None, model: str | None = None, key_env: str | None = None) -> OpenAICompatOracle:
+    """DeepSeek by default. With `url`, any provider that offers the standard chat-completions API
+    (Groq, OpenRouter, a local Ollama at http://localhost:11434/v1, ...). The key is read from the environment
+    variable named by `key_env` (default ORACLE_API_KEY), never passed on a command line. A local server needs no
+    key, so a placeholder is used for http://localhost and http://127.0.0.1 only."""
+    if not url:
+        return DeepSeekOracle(model=model)
+    if not model:
+        raise ValueError("a model name is required with an oracle URL")
+    key_env = key_env or "ORACLE_API_KEY"
+    key = os.environ.get(key_env, "").strip()
+    if not key and _is_local(url):
+        key = "local"
+    return OpenAICompatOracle(url, model, api_key=key or None, key_env=key_env)

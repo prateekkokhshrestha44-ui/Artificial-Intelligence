@@ -2,6 +2,8 @@
 
 Setup:   set DEEPSEEK_API_KEY=your-key       (never paste it into a chat or a file)
 Usage:   python scripts/wire_demo.py [--model NAME] [--cpu] [--workspace DIR]
+         [--oracle-url URL --oracle-model NAME [--oracle-key-env VAR]]   (any OpenAI-compatible provider)
+         e.g. Ollama as the outside model, no key:  --oracle-url http://localhost:11434/v1 --oracle-model qwen2.5-coder:3b
 
 The agent works locally. If it needs general knowledge it calls ask_external; the gateway removes anything
 project-specific, YOU see and approve exactly what leaves, and the answer comes back labelled as untrusted.
@@ -13,10 +15,11 @@ from pathlib import Path
 
 from lattice import Agent, AuditLog, Gateway, OllamaBackend, Vocabulary, Workspace, build_default_tools, build_oracle_tool
 from lattice.gateway import console_approver
-from lattice.providers import DeepSeekOracle
+from lattice.providers import build_oracle
 
 argv = sys.argv[1:]
 model, cpu, root = "qwen2.5-coder:3b", False, "./workspace_wire"
+oracle_url = oracle_model = oracle_key_env = None
 i = 0
 while i < len(argv):
     if argv[i] == "--model":
@@ -25,11 +28,18 @@ while i < len(argv):
         cpu, i = True, i + 1
     elif argv[i] == "--workspace":
         root, i = argv[i + 1], i + 2
+    elif argv[i] == "--oracle-url":
+        oracle_url, i = argv[i + 1], i + 2
+    elif argv[i] == "--oracle-model":
+        oracle_model, i = argv[i + 1], i + 2
+    elif argv[i] == "--oracle-key-env":
+        oracle_key_env, i = argv[i + 1], i + 2
     else:
-        sys.exit(f"unknown option {argv[i]!r}. Options: --model NAME, --cpu, --workspace DIR")
+        sys.exit(f"unknown option {argv[i]!r}. Options: --model NAME, --cpu, --workspace DIR, "
+                 "--oracle-url URL, --oracle-model NAME, --oracle-key-env VAR")
 
 try:
-    oracle = DeepSeekOracle()
+    oracle = build_oracle(oracle_url, oracle_model, oracle_key_env)
 except ValueError as e:
     sys.exit(f"error: {e}")
 
