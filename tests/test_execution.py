@@ -171,6 +171,7 @@ def test_docker_command_is_locked_down(ws):
 
 
 def test_windows_style_line_endings_are_normalised(ws):
-    put(ws, "t.py", "import sys\nsys.stdout.write('a\\r\\nb\\rc\\n')")
+    # raw bytes, so Windows does not add its own newline translation to the test input
+    put(ws, "t.py", "import sys\nsys.stdout.buffer.write(b'a\\r\\nb\\r\\r\\nc\\rd\\n')")
     out = run(ws, "python t.py")
-    assert "\r" not in out and "a\nb\nc" in out
+    assert "\r" not in out and out.endswith("a\nb\nc\nd")

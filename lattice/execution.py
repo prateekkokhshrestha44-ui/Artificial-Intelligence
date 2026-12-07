@@ -25,6 +25,7 @@ HONEST LIMIT -- read this before selling or exposing it:
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -164,7 +165,7 @@ class LocalRunner:
             proc.wait()
         reader.join(timeout=5)
         text = b"".join(chunks).decode("utf-8", errors="replace")
-        text = text.replace("\r\n", "\n").replace("\r", "\n")      # Windows line endings garble printed output
+        text = re.sub(r"\r+\n", "\n", text).replace("\r", "\n")    # Windows line endings garble printed output
         return RunResult(None if timed_out else proc.returncode, text, timed_out, state["truncated"])
 
 
