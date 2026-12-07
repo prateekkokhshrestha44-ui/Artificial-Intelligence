@@ -164,6 +164,7 @@ class LocalRunner:
             proc.wait()
         reader.join(timeout=5)
         text = b"".join(chunks).decode("utf-8", errors="replace")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")      # Windows line endings garble printed output
         return RunResult(None if timed_out else proc.returncode, text, timed_out, state["truncated"])
 
 

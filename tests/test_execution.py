@@ -168,3 +168,9 @@ def test_docker_command_is_locked_down(ws):
     assert "--cap-drop ALL" in joined and "no-new-privileges" in joined and "--memory" in joined
     assert argv[-4:] == ["python", "-m", "pytest", "-q"] and "lattice-runner" in argv
     assert sys.executable not in argv                      # the host's python path must not leak into the container
+
+
+def test_windows_style_line_endings_are_normalised(ws):
+    put(ws, "t.py", "import sys\nsys.stdout.write('a\\r\\nb\\rc\\n')")
+    out = run(ws, "python t.py")
+    assert "\r" not in out and "a\nb\nc" in out
