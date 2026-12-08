@@ -62,12 +62,13 @@ def build_spec() -> dict:
         "paths": {
             "/v1/health": {"get": _op("Liveness check (no auth)", errors=(), secure=False)},
             "/v1/openapi.json": {"get": _op("This document (no auth)", errors=(), secure=False)},
-            "/v1/tasks": {"post": _op("Run a task and wait for the result", _ref("TaskRequest"), schema=_ref("TaskResult"), errors=("400", "401", "409", "429"))},
-            "/v1/jobs": {"post": _op("Start a task in the background", _ref("TaskRequest"), ok="202", ok_desc="Accepted", schema=_ref("Job"), errors=("400", "401", "409", "429"))},
+            "/v1/tasks": {"post": _op("Run a task and wait for the result", _ref("TaskRequest"), schema=_ref("TaskResult"), errors=("400", "401", "402", "403", "409", "429"))},
+            "/v1/jobs": {"post": _op("Start a task in the background", _ref("TaskRequest"), ok="202", ok_desc="Accepted", schema=_ref("Job"), errors=("400", "401", "402", "403", "409", "429"))},
             "/v1/jobs/{job_id}": {"get": _op("Poll a background job", schema=_ref("Job"), errors=("401", "404"), params=_PATH_PARAM("job_id"))},
             "/v1/memory": {
                 "get": _op("List recent memory entries"),
                 "post": _op("Add a memory entry", _ref("MemoryAdd"), ok="201", errors=("400", "401"))},
+            "/v1/usage": {"get": _op("This month's usage for this tenant, the task limit and what is left, and the license summary")},
             "/v1/audit": {"get": _op("Last 50 external-question events for this tenant (what was sent, what was blocked)")},
             "/v1/skills": {"get": _op("List available skills")},
             "/v1/gateway/preview": {"post": _op("Show what the privacy gateway would let out (sends nothing)", _ref("PreviewRequest"), errors=("400", "401"))},

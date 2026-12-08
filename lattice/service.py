@@ -11,6 +11,11 @@ Rules (fail closed):
   * Errors are `{"error": {"code": ..., "message": ...}}`. Unexpected errors return a generic 500 with no details.
   * Long tasks: POST /v1/jobs returns a job id at once; poll GET /v1/jobs/<id>. Jobs are in memory (a restart forgets them).
   * file_matches (regex) checks are NOT accepted over HTTP: a hostile regex can hang a worker (ReDoS).
+  * With a `license`, its limits are enforced: tenant count (at start), tasks per month (402), features (403).
+    An expired license falls back to the community limits. With no license object there are no limits (library use);
+    the server command line always loads one.
+  * Usage (tasks, steps, tool calls, verified tasks) is counted per tenant per month; a task that fails before it
+    does its work is not counted.
 """
 from __future__ import annotations
 
@@ -21,13 +26,16 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 from typing import Callable, Mapping
 
 from .agent import Agent
 from .backends import ModelBackend
 from .gateway import AuditLog, Gateway, FakeOracle, Oracle, Vocabulary, build_oracle_tool
+from .licensing import COMMUNITY, License, Limits
 from .memory import Ledger
+from .metering import UsageMeter
 from .skills import DirectorySkillRegistry, SkillRegistry
 from .tools import ToolError, Workspace, build_default_tools
 from .verify import FileContains, FileEquals, FileExists, NoFile
@@ -85,6 +93,9 @@ class LatticeService:
         max_jobs_kept: int = 500,
         oracle_factory: Callable[[], Oracle] | None = None,
         external_policy: str = "clean_only",
+        license: License | None = None,
+        meter: UsageMeter | None = None,
+        today: Callable[[], date] = date.today,
     ):
         if external_policy not in ("clean_only", "allow_abstracted"):
             raise ValueError("external_policy must be 'clean_only' or 'allow_abstracted'")
@@ -93,7 +104,13 @@ class LatticeService:
         self.allow_anonymous = allow_anonymous
         if not self.keys and not allow_anonymous:
             raise ValueError("no API keys configured; refusing to start an open service (use allow_anonymous only for local dev)")
+        self.license, self._today = license, today
+        limits = self._limits()
+        tenants = set(self.keys.values()) or {"dev"}
+        if limits is not None and len(tenants) > limits.max_tenants:
+            raise ValueError(f"the license allows {limits.max_tenants} tenant(s) but {len(tenants)} are configured")
         self.data_dir = Path(data_dir)
+        self.meter = meter if meter is not None else UsageMeter(self.data_dir / "usage.db")
         self.backend_factory = backend_factory
         self.skills: SkillRegistry | None = DirectorySkillRegistry(skills_dir) if skills_dir else None
         self.max_steps_cap = max_steps_cap
@@ -127,8 +144,64 @@ class LatticeService:
         with self._guard:
             return self._run_locks.setdefault(tenant, threading.Lock())
 
+    # ---- license limits and usage ----------------------------------------------------
+    def _limits(self) -> Limits | None:
+        """The limits in force today, or None when there is no license object (no limits)."""
+        lic = self.license
+        if lic is None:
+            return None
+        if lic.valid and lic.expires and self._today() > date.fromisoformat(lic.expires):
+            return COMMUNITY                      # expired while the server was running
+        return lic.limits
+
+    def _require_feature(self, feature: str) -> None:
+        limits = self._limits()
+        if limits is not None and feature not in limits.features:
+            raise ApiError(403, "feature_not_licensed", f"your license does not include '{feature}'")
+
+    def _admit(self, req: dict, *, job: bool = False) -> None:
+        if job:
+            self._require_feature("jobs")
+        if req["use_external"]:
+            self._require_feature("external")
+
+    def _consume(self, tenant: str) -> None:
+        limits = self._limits()
+        quota = None if limits is None else limits.monthly_tasks
+        if not self.meter.try_consume(tenant, "tasks", quota):
+            raise ApiError(402, "quota_exceeded", "the monthly task limit of the license has been reached")
+
+    def _record_usage(self, tenant: str, out: dict) -> None:
+        try:                                      # counting must never lose a finished result
+            self.meter.record(tenant, "steps", int(out.get("steps") or 0))
+            self.meter.record(tenant, "tool_calls", int(out.get("tool_calls") or 0))
+            if out.get("verified") is True:
+                self.meter.record(tenant, "tasks_verified", 1)
+        except Exception:
+            pass
+
+    def _usage(self, tenant: str) -> tuple[int, dict]:
+        limits = self._limits()
+        report = self.meter.report()
+        quota = None if limits is None else limits.monthly_tasks
+        used = report["totals"].get("tasks", 0)
+        out = {
+            "period": report["period"], "usage": report["tenants"].get(tenant, {}),
+            "monthly_tasks_limit": quota,
+            "monthly_tasks_remaining": None if quota is None else max(0, quota - used),
+        }
+        lic = self.license
+        if lic is not None:
+            expired = lic.valid and limits is COMMUNITY
+            out["license"] = {
+                "status": "expired" if expired else lic.status, "plan": "community" if (expired or not lic.valid) else lic.plan,
+                "expires": lic.expires, "features": sorted(limits.features),
+            }
+        return 200, out
+
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self.meter.close()
         with self._guard:
             for ledger in self._ledgers.values():
                 ledger.close()
@@ -187,6 +260,8 @@ class LatticeService:
                 return self._memory_list(tenant)
             if method == "POST":
                 return self._memory_add(tenant, self._json(body))
+        if route == "usage" and method == "GET":
+            return self._usage(tenant)
         if route == "audit" and method == "GET":
             return self._audit(tenant)
         if route == "skills" and method == "GET":
@@ -308,10 +383,12 @@ class LatticeService:
         }
         if req["include_transcript"]:
             out["transcript"] = result.transcript[2:]
+        self._record_usage(tenant, out)
         return out
 
     def _task(self, tenant: str, data: dict) -> tuple[int, dict]:
         req = self._parse_task(data)
+        self._admit(req)
         lock = self._run_lock(tenant)
         if not lock.acquire(blocking=False):
             raise ApiError(409, "busy", "this tenant already has a task running; wait for it to finish")
@@ -319,7 +396,12 @@ class LatticeService:
             if not self._slots.acquire(blocking=False):
                 raise ApiError(429, "too_busy", "the server is at its limit of concurrent tasks; retry shortly")
             try:
-                return 200, self._execute(tenant, req)
+                self._consume(tenant)
+                try:
+                    return 200, self._execute(tenant, req)
+                except BaseException:
+                    self.meter.refund(tenant, "tasks")
+                    raise
             finally:
                 self._slots.release()
         finally:
@@ -328,11 +410,13 @@ class LatticeService:
     # ---- background jobs (for tasks that take minutes) -------------------------------
     def _job_submit(self, tenant: str, data: dict) -> tuple[int, dict]:
         req = self._parse_task(data)
+        self._admit(req, job=True)
         with self._guard:
             if any(j["tenant"] == tenant and j["status"] in ("queued", "running") for j in self._jobs.values()):
                 raise ApiError(409, "busy", "this tenant already has a job queued or running")
             if sum(j["status"] == "queued" for j in self._jobs.values()) >= self.max_queued_jobs:
                 raise ApiError(429, "queue_full", "the job queue is full; retry later")
+            self._consume(tenant)
             job_id = secrets.token_urlsafe(12)
             self._jobs[job_id] = {"tenant": tenant, "status": "queued", "submitted": time.time()}
             self._evict_old_jobs()
@@ -347,6 +431,7 @@ class LatticeService:
                 result = self._execute(tenant, req)
                 update = {"status": "done", "result": result}
             except Exception:
+                self.meter.refund(tenant, "tasks")
                 update = {"status": "failed", "error": {"code": "internal_error", "message": "the task crashed"}}
         with self._guard:
             self._jobs[job_id].update(update, finished=time.time())

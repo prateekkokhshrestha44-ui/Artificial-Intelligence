@@ -40,3 +40,18 @@ It records what the server did; it is not a payment system.
 * Count each task; answer 402 `quota_exceeded` past `monthly_tasks`; refund the count if the server fails.
 * Gate features (`external`, `jobs`) by license.
 * `GET /v1/usage` for each tenant, and a usage report command for you.
+
+## Enforcement in the server (Step 7b)
+
+`python -m lattice.server` loads the license (`LATTICE_LICENSE` or `LATTICE_LICENSE_FILE`) and prints its status at start-up.
+
+| Situation | Result |
+|---|---|
+| More API-key tenants than `max_tenants` | the server refuses to start |
+| Monthly task limit reached (account-wide) | `402 quota_exceeded` |
+| `/v1/jobs` or `use_external` without that feature | `403 feature_not_licensed` |
+| License expired while running | community limits apply immediately |
+| No valid license | community: 1 tenant, 100 tasks/month, no features |
+
+A task that fails before doing its work (busy, crash) is refunded. `GET /v1/usage` shows this month's usage, what is left and the plan (never the customer name).
+Command line: `--license-status`, `--usage-report`. Usage is stored in `DATA_DIR/usage.db`.
